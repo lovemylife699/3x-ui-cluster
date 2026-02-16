@@ -134,15 +134,19 @@ func (s *SlaveController) connectSlave(c *gin.Context) {
     if err != nil {
         return
     }
-    
+
+    // Basic DoS protection / safety.
+    ws.SetReadLimit(1 << 20) // 1MB
+
     s.slaveService.AddSlaveConn(slave.Id, ws)
-    
+
     // Initial Config Push
-    s.slaveService.PushConfig(slave.Id)
+    _ = s.slaveService.PushConfig(slave.Id)
 
     for {
         _, msg, err := ws.ReadMessage()
         if err != nil {
+            logger.Infof("Slave %d ws closed: %v", slave.Id, err)
             break
         }
         

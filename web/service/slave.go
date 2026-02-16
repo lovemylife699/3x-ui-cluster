@@ -1,6 +1,8 @@
 package service
 
 import (
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -22,9 +24,16 @@ type SlaveService struct {
 }
 
 // In-memory store for active connections
+// NOTE: gorilla/websocket does NOT allow concurrent writes on the same Conn.
+// We wrap each conn with a mutex to serialize writes.
+type managedConn struct {
+	c  *websocket.Conn
+	mu sync.Mutex
+}
+
 var (
-	slaveConns      = make(map[int]*websocket.Conn)
-	slaveLock       sync.RWMutex
+	slaveConns         = make(map[int]*managedConn)
+	slaveLock          sync.RWMutex
 	slaveOnlineClients = make(map[int][]string) // Store online clients per slave
 )
 
@@ -32,9 +41,9 @@ func (s *SlaveService) AddSlaveConn(slaveId int, conn *websocket.Conn) {
 	slaveLock.Lock()
 	defer slaveLock.Unlock()
 	if old, ok := slaveConns[slaveId]; ok {
-		old.Close()
+		old.c.Close()
 	}
-	slaveConns[slaveId] = conn
+	slaveConns[slaveId] = &managedConn{c: conn}
 	logger.Infof("Slave %d connected", slaveId)
 }
 
@@ -42,7 +51,7 @@ func (s *SlaveService) RemoveSlaveConn(slaveId int) {
 	slaveLock.Lock()
 	defer slaveLock.Unlock()
 	if conn, ok := slaveConns[slaveId]; ok {
-		conn.Close()
+		conn.c.Close()
 		delete(slaveConns, slaveId)
 	}
 	// Clear online clients for this slave
@@ -101,14 +110,16 @@ func (s *SlaveService) PushConfig(slaveId int) error {
 	}
 
 	slaveLock.RLock()
-	conn, ok := slaveConns[slaveId]
+	mc, ok := slaveConns[slaveId]
 	slaveLock.RUnlock()
 
 	if !ok {
 		return fmt.Errorf("slave %d not connected", slaveId)
 	}
 
-	return conn.WriteMessage(websocket.TextMessage, data)
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	return mc.c.WriteMessage(websocket.TextMessage, data)
 }
 
 func (s *SlaveService) RestartSlaveXray(slaveId int) error {
@@ -120,14 +131,16 @@ func (s *SlaveService) RestartSlaveXray(slaveId int) error {
 	}
 
 	slaveLock.RLock()
-	conn, ok := slaveConns[slaveId]
+	mc, ok := slaveConns[slaveId]
 	slaveLock.RUnlock()
 
 	if !ok {
 		return fmt.Errorf("slave %d not connected", slaveId)
 	}
 
-	return conn.WriteMessage(websocket.TextMessage, data)
+	mc.mu.Lock()
+	defer mc.mu.Unlock()
+	return mc.c.WriteMessage(websocket.TextMessage, data)
 }
 
 func (s *SlaveService) GetAllSlaves() ([]*model.Slave, error) {
@@ -162,16 +175,16 @@ func (s *SlaveService) GetAllSlavesWithTraffic() ([]map[string]interface{}, erro
 		totalDownlink = trafficSum.TotalDown
 
 		result[i] = map[string]interface{}{
-			"id":           slave.Id,
-			"name":         slave.Name,
-			"address":      slave.Address,
-			"port":         slave.Port,
-			"secret":       slave.Secret,
-			"status":       slave.Status,
-			"lastSeen":     slave.LastSeen,
-			"version":      slave.Version,
-			"systemStats":  slave.SystemStats,
-			"totalUplink":  totalUplink,
+			"id":            slave.Id,
+			"name":          slave.Name,
+			"address":       slave.Address,
+			"port":          slave.Port,
+			// NOTE: do NOT return slave.Secret in list APIs (leak risk)
+			"status":        slave.Status,
+			"lastSeen":      slave.LastSeen,
+			"version":       slave.Version,
+			"systemStats":   slave.SystemStats,
+			"totalUplink":   totalUplink,
 			"totalDownlink": totalDownlink,
 		}
 	}
@@ -206,12 +219,23 @@ func (s *SlaveService) AddSlave(slave *model.Slave) error {
 }
 
 func generateRandomSecret(length int) string {
-	const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+	// Cryptographically secure secret generation.
+	// We return a URL-safe string (no padding) and clamp to the requested length.
 	b := make([]byte, length)
-	for i := range b {
-		b[i] = charset[time.Now().UnixNano()%int64(len(charset))]
+	if _, err := rand.Read(b); err != nil {
+		// Best-effort fallback (should be extremely rare).
+		logger.Warningf("crypto/rand failed, falling back to time-based secret: %v", err)
+		const charset = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+		for i := range b {
+			b[i] = charset[time.Now().UnixNano()%int64(len(charset))]
+		}
+		return string(b)
 	}
-	return string(b)
+	secret := base64.RawURLEncoding.EncodeToString(b)
+	if len(secret) > length {
+		secret = secret[:length]
+	}
+	return secret
 }
 
 func (s *SlaveService) DeleteSlave(id int) error {

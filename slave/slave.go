@@ -80,7 +80,12 @@ func (s *Slave) connectAndLoop() {
 		}
 		url = fmt.Sprintf("%spanel/api/slave/connect?secret=%s", baseUrl, s.Secret)
 	}
-	logger.Infof("Connecting to %s", url)
+	// NOTE: Never log secrets (query params may be captured by logs/monitors)
+	logUrl := url
+	if i := strings.Index(logUrl, "?"); i >= 0 {
+		logUrl = logUrl[:i]
+	}
+	logger.Infof("Connecting to %s", logUrl)
 	c, _, err := websocket.DefaultDialer.Dial(url, nil)
 	if err != nil {
 		logger.Error("Connect failed:", err)
